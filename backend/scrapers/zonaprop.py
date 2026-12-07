@@ -12,6 +12,7 @@ from playwright.async_api import async_playwright
 
 from contextlib import asynccontextmanager
 
+from .portal_coords import extract_zonaprop
 from .base import BaseScraper, ScrapeBlockedError, UA, normalize_phone, parse_price
 from config import settings
 
@@ -951,6 +952,9 @@ def _extract_detail(html: str) -> Dict[str, Any]:
     _set("description",       _get_description(soup, ld))
     _set("amenities",         _get_amenities(soup))
     _set("images",            _get_images(soup, ld, html))
+    coords = extract_zonaprop(html)
+    if coords:
+        result["lat"], result["lng"] = coords
 
     # ── Publisher ─────────────────────────────────────────────────────────────
     _set("real_estate",       _get_publisher(soup, ld))

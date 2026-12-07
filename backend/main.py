@@ -21,12 +21,15 @@ from pydantic import BaseModel
 
 from geocoding_tasks import run_geocode
 from house_fields import migrate_publish_fields
+from location_migration import apply_location_backfill, migrate_location_fields
+from location_scope import coordinate_status, resolve_scope, scoped_house
 from scheduler import get_scheduler_status, setup_scheduler
 from deduplicator import apply_dedup, find_duplicates
 from same_engine_dedup import apply_same_engine_dedup, find_same_engine_duplicates
 from schemas import (
     AllHousesResponse,
     BulkReviewRequest,
+    CountryRequest,
     CreateSessionRequest,
     DedupApplyRequest,
     DedupApplyResponse,
@@ -59,6 +62,7 @@ runs: Dict[str, dict] = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan: startup and shutdown events."""
+    migrate_location_fields()
     # Backfill publish-tracking fields on legacy houses (idempotent).
     migrate_publish_fields()
     setup_scheduler(runs)
@@ -142,7 +146,34 @@ async def get_user(username: str):
     sessions.sort(
         key=lambda s: s.get("last_executed") or s["created_at"], reverse=True
     )
-    return {"username": username, "is_new": is_new, "sessions": sessions}
+    return {"username": username, "is_new": is_new, "country": user_data.get("country"), "sessions": sessions}
+
+
+@app.post("/api/users/{username}", status_code=201, response_model=OkResponse)
+async def create_user(username: str, body: CountryRequest):
+    username = _validate_username(username)
+
+    def update(db: dict):
+        if username in db["users"]:
+            raise HTTPException(409, "El usuario ya existe.")
+        db["users"][username] = {"country": body.country, "sessions": {}}
+
+    atomic_update(update)
+    return {"ok": True}
+
+
+@app.put("/api/users/{username}", response_model=OkResponse)
+async def update_user_country(username: str, body: CountryRequest):
+    username = _validate_username(username)
+
+    def update(db: dict):
+        user = db["users"].get(username)
+        if user is None:
+            raise HTTPException(404, "Usuario no encontrado.")
+        user["country"] = body.country
+
+    atomic_update(update)
+    return {"ok": True}
 
 
 @app.post("/api/users/{username}/sessions", status_code=201)
@@ -169,12 +200,17 @@ async def create_session(username: str, body: CreateSessionRequest):
         "last_executed": None,
         "search_sources": search_sources,
         "label": body.label,
+        "province": body.province,
         "house_ids": [],
     }
 
     def update(db: dict):
-        db["users"].setdefault(username, {"sessions": {}})
-        db["users"][username]["sessions"][session_id] = session
+        user = db["users"].get(username)
+        if user is None:
+            raise HTTPException(404, "Primero creá el usuario y definí su país.")
+        if not (user.get("country") or "").strip():
+            raise HTTPException(400, "Primero definí el país del usuario.")
+        user["sessions"][session_id] = session
 
     atomic_update(update)
     return session
@@ -186,7 +222,9 @@ async def get_session(username: str, session_id: str):
     username = _validate_username(username)
     db = read_db()
     session = _session_or_404(db, username, session_id)
-    houses = [db["houses"][hid] for hid in session["house_ids"] if hid in db["houses"]]
+    country = db["users"][username].get("country")
+    houses = [scoped_house(db["houses"][hid], country, session.get("province"))
+              for hid in session["house_ids"] if hid in db["houses"]]
     return {**session, "houses": houses}
 
 
@@ -211,7 +249,7 @@ async def get_all_houses(username: str):
             seen.add(hid)
             house = db["houses"].get(hid)
             if house is not None:
-                houses.append(house)
+                houses.append(scoped_house(house, user_data.get("country"), house.get("province"), hide_unsafe=False))
     return {"houses": houses}
 
 
@@ -238,6 +276,10 @@ async def update_session(username: str, session_id: str, body: UpdateSessionRequ
             session["search_sources"] = [{"engine": s.engine, "filter": s.filter} for s in body.search_sources]
         if body.label is not None:
             session["label"] = body.label
+        if "province" in body.model_fields_set:
+            if body.province is None:
+                raise HTTPException(400, "La provincia es obligatoria.")
+            session["province"] = body.province
 
     atomic_update(update)
     return {"ok": True}
@@ -312,24 +354,36 @@ async def update_house(house_id: str, body: UpdateHouseRequest):
 
 
 @app.get("/api/houses/{house_id}", response_model=Dict[str, Any])
-async def get_house(house_id: str):
+async def get_house(house_id: str, username: str = None, session_id: str = None):
     """Devuelve los datos completos de una propiedad."""
     db = read_db()
     house = db["houses"].get(house_id)
     if not house:
         raise HTTPException(404, "House not found")
+    if username:
+        country, province = _house_scope(db, house_id, username, session_id)
+        return scoped_house(house, country, province, hide_unsafe=bool(session_id))
+    if session_id:
+        raise HTTPException(400, "Indicá el usuario de la búsqueda.")
     return house
 
 
 @app.post("/api/houses/{house_id}/geocode", response_model=GeocodeResponse)
-async def geocode_house(house_id: str, background_tasks: BackgroundTasks):
+async def geocode_house(house_id: str, background_tasks: BackgroundTasks, username: str = None, session_id: str = None):
     """Lanza la geocodificación de una propiedad individual."""
     db = read_db()
     house = db["houses"].get(house_id)
     if not house:
         raise HTTPException(404, "House not found")
+    if not username:
+        raise HTTPException(400, "Indicá el usuario para geocodificar.")
+    username = _validate_username(username)
+    country, province = _house_scope(db, house_id, username, session_id)
+    country, province = _require_scope(country, province)
     address = house.get("manual_address") or house.get("address")
     if not address:
+        return {"run_id": None, "already_done": True}
+    if coordinate_status(house.get("lat"), house.get("lng"), country, province) == "verified":
         return {"run_id": None, "already_done": True}
 
     _prune_runs(runs)
@@ -337,7 +391,8 @@ async def geocode_house(house_id: str, background_tasks: BackgroundTasks):
     runs[run_id] = make_run(run_id, total=1, message="Geocodificando…", triggered_by="geocode_single")
     # force=True: an explicit single-house geocode bypasses the negative
     # address cache (the address may have just changed, or the user is retrying).
-    background_tasks.add_task(run_geocode, house_ids=[house_id], run_id=run_id, runs=runs, force=True)
+    background_tasks.add_task(run_geocode, house_ids=[house_id], run_id=run_id, runs=runs, force=True,
+                              username=username, session_id=session_id, country=country, province=province)
     return {"run_id": run_id, "already_done": False}
 
 
@@ -374,6 +429,7 @@ async def geocode_session(
     username = _validate_username(username)
     db = read_db()
     session = _session_or_404(db, username, session_id)
+    country, province = _require_scope(db["users"][username].get("country"), session.get("province"))
 
     # Check if a geocode run is already active for this session
     for r in runs.values():
@@ -385,8 +441,8 @@ async def geocode_session(
         house = db["houses"].get(hid)
         if not house or not (house.get("manual_address") or house.get("address")):
             continue
-        if house.get("lat") is not None and house.get("lng") is not None:
-            continue  # already geocoded
+        if coordinate_status(house.get("lat"), house.get("lng"), country, province) == "verified":
+            continue  # already inside the search's province
         if house.get("geocode_failed") and not force:
             continue  # previously failed, skip unless forced
         needs_api.append(hid)
@@ -403,7 +459,8 @@ async def geocode_session(
         message="Geocodificando direcciones…",
         triggered_by="geocode",
     )
-    background_tasks.add_task(run_geocode, house_ids=needs_api, run_id=run_id, runs=runs, force=force)
+    background_tasks.add_task(run_geocode, house_ids=needs_api, run_id=run_id, runs=runs, force=force,
+                              username=username, session_id=session_id, country=country, province=province)
     return {"run_id": run_id, "already_done": False}
 
 
@@ -526,6 +583,9 @@ async def import_db(file: UploadFile = File(...)):
             "¿Es realmente un backup de Mudate?",
         )
 
+    # Old backups receive the same idempotent backfill before being imported.
+    apply_location_backfill(data)
+
     # 4. Atomic replace. Compact like atomic_update() writes it, so the file
     # has one format whether it came from a restore or from a save.
     with tempfile.NamedTemporaryFile(
@@ -599,6 +659,30 @@ def _session_or_404(db: dict, username: str, session_id: str) -> dict:
     if not session:
         raise HTTPException(404, f"Session '{session_id}' not found")
     return session
+
+
+def _require_scope(country: str, province: str):
+    if not country or not province:
+        raise HTTPException(400, "Definí el país del usuario y la provincia de la búsqueda para geocodificar.")
+    scope = resolve_scope(country, province)
+    if scope is None:
+        raise HTTPException(400, "No se reconoce el país o la provincia; por ahora se admiten provincias de Argentina.")
+    return scope
+
+
+def _house_scope(db: dict, house_id: str, username: str, session_id: str = None):
+    username = _validate_username(username)
+    user = db.get("users", {}).get(username)
+    if user is None:
+        raise HTTPException(404, "Usuario no encontrado.")
+    if session_id:
+        session = _session_or_404(db, username, session_id)
+        if house_id not in session.get("house_ids", []):
+            raise HTTPException(404, "La propiedad no pertenece a esta búsqueda.")
+        return user.get("country"), session.get("province")
+    if not any(house_id in s.get("house_ids", []) for s in user.get("sessions", {}).values()):
+        raise HTTPException(404, "La propiedad no pertenece al usuario.")
+    return user.get("country"), db["houses"][house_id].get("province")
 
 
 # ── Static files (frontend) ───────────────────────────────────────────────────

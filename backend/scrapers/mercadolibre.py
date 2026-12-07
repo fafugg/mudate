@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 import httpx
 from bs4 import BeautifulSoup
 
+from .portal_coords import extract_mercadolibre
 from .base import BaseScraper, UA, coerce_float, coerce_int
 from config import settings
 
@@ -862,6 +863,13 @@ async def _scrape_detail(page, url: str) -> Dict[str, Any]:
                 merged = _merge_gallery_images(existing, imgs)
                 limit = settings.max_gallery_images
                 result["images"] = merged[:limit] if limit else merged
+        except Exception:
+            pass
+
+        try:
+            coords = extract_mercadolibre(await page.content())
+            if coords:
+                result["lat"], result["lng"] = coords
         except Exception:
             pass
 

@@ -118,17 +118,17 @@ OPENCAGE_API_KEY=your_key_here uvicorn main:app --host 0.0.0.0 --port 8010
 
 ### 1. Log in
 
-Enter any username on the login screen. No password is required — usernames exist only to separate data between multiple people sharing the same instance. If the username doesn't exist yet, you'll be prompted to create it.
+Enter any username on the login screen. No password is required — usernames exist only to separate data between multiple people sharing the same instance. A new user must enter a country before continuing; existing users missing a country are prompted to add one. Change it later from the sessions menu.
 
 ### 2. Create a search
 
-Click **Nueva búsqueda** and paste the path portion of a Zonaprop, Argenprop, MercadoLibre, or Remax search URL — the part after the domain. For example:
+Click **Nueva búsqueda**, enter the required province, and paste a Zonaprop, Argenprop, MercadoLibre, or Remax search URL. For example:
 
 ```
 /inmuebles-venta-palermo-capital-federal-argentina.html
 ```
 
-You can also give the search a custom label to identify it later.
+You can also give the search a custom label to identify it later. The source editor lets you correct the province. The country and province are mandatory geocoding constraints; Argentina's provinces are currently supported.
 
 ### 3. Run the scraper
 
@@ -161,7 +161,7 @@ On mobile, extra filters collapse under a **Filtros** toggle button. The Tabla/M
 
 ### 6. Map view
 
-Click **Mapa**. Addresses are geocoded automatically the first time you open map view. A pin appears for each property that has a known location. Click a pin to open the detail panel.
+Click **Mapa**. Addresses are geocoded automatically when needed. A session shows pins only if their coordinates are inside its selected province according to the bundled Georef/IGN boundaries; outside or unverifiable coordinates remain stored but are hidden. **Ver todo** continues to display all pins, with a warning for unverified locations. Buenos Aires province and CABA are distinct. Province membership does not establish exact address accuracy.
 
 If an address fails to geocode, you can enter a corrected address manually in the detail panel and click **Geocodificar** to retry.
 
@@ -395,11 +395,16 @@ Centralized configuration singleton. All environment variables and magic constan
 
 ### Backend — `geocoder.py`
 
-#### `geocode(address: str, force: bool = False) → GeocodeResult`
-Consults the address cache, then Georef, optional Geoapify, OpenCage and private Nominatim. `force=True` bypasses negative cache entries, not successful ones. Results carry provider and approximate-precision metadata; temporary provider errors are distinguished from no match.
+#### `geocode(address: str, country: str, province: str, force: bool = False) → GeocodeResult`
+Consults the scope-specific address cache, then Georef, optional Geoapify, OpenCage and private Nominatim. Provider results must match the selected province and its polygon. `force=True` bypasses negative cache entries, not successful ones. Results carry provider and approximate-precision metadata; temporary provider errors are distinguished from no match.
+
+If a provider becomes unavailable during a geocoding run, later addresses in that run skip it and continue with the other providers. Requests already in flight may finish. Unresolved addresses remain retryable; a subsequent run can try the provider again, subject to the existing cooldown and quota limits.
 
 #### `save_geocache() → None`
-Persists successful and definitive no-match results next to the database; legacy coordinate entries remain readable. Failures expire after seven days, and legacy failures are retried under the new cascade. Temporary errors are never negatively cached. `db.json.geocode-quota.json` tracks conservative request limits across restarts and workers.
+Persists successful and definitive no-match results next to the database. Cache and in-flight keys include country and province; legacy address-only entries are not reused. Failures expire after seven days. Temporary errors are never negatively cached. `db.json.geocode-quota.json` tracks conservative request limits across restarts and workers.
+
+#### Province data and migration
+`backend/location_scope.py` checks coordinates offline using the Georef/IGN data in `backend/data/` (see its attribution and licence). Unknown scopes fail closed. `backend/location_migration.py` performs the one-time requested backfill for all houses and for `facu`, creating a timestamped database backup before the first write. On import, older backups receive the same idempotent backfill. The migration never clears coordinates.
 
 ---
 
@@ -514,6 +519,9 @@ Merges selected same-engine duplicate groups. For each group: updates the old ho
 
 ### Backend — `main.py`
 
+#### `POST /api/users/{username}` / `PUT /api/users/{username}`
+Create a user or update its country with `{ "country": "Argentina" }`. The country is required and must be non-empty. Session creation also requires a non-empty `province`.
+
 #### `GET /api/users/{username}/houses`
 Returns every house of the user across all their sessions, deduplicated by `internal_id` (a house shared by two searches is stored once). Feeds the "Ver todo" aggregate view, which reuses the session table/card/map screen without a real session behind it.
 
@@ -584,7 +592,7 @@ Initialises the Leaflet map (first call) or resizes and re-renders pins (subsequ
 Clears and re-renders all map pins for the filtered house list. Uses `L.circleMarker` with colour-coded fills by review status. Clicking a pin opens the detail panel.
 
 #### `geocode(address, houseId)`
-Calls `POST /api/houses/{id}/geocode` to re-geocode a single house, then polls until the run completes and refreshes the house data.
+Calls `POST /api/houses/{id}/geocode?username=...&session_id=...` to re-geocode a single house in its search scope, then polls until the run completes and refreshes the house data. In **Ver todo**, omit `session_id` to use the house's province with the user's country. A scoped single-house GET accepts the same query parameters.
 
 #### `openLightbox(images, index)` / `lightboxNext()` / `lightboxPrev()`
 Opens the image lightbox at a given index. Arrow keys navigate images. If no lightbox is open but a detail panel is open, arrow keys open the lightbox from the first or last image.

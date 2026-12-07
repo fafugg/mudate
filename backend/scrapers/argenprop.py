@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import parse_qs, urlsplit
 
 from config import settings
+from .portal_coords import extract_argenprop
 from .base import (
     BLOCK_STATUSES,
     BaseScraper,
@@ -409,6 +410,10 @@ async def _scrape_detail(page, url: str) -> Dict[str, Any]:
 
         if isinstance(result.get("images"), list):
             result["images"] = _merge_image_urls(result["images"])
+        if result.get("lat") is None or result.get("lng") is None:
+            coords = extract_argenprop(await page.content())
+            if coords:
+                result["lat"], result["lng"] = coords
         return result
     except Exception as e:
         logger.error("AP detail error %s: %s: %s", url[-80:], type(e).__name__, e)

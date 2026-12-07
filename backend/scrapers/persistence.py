@@ -10,6 +10,7 @@ from typing import Any, Dict, List
 
 from house_fields import (
     advance_first_published,
+    apply_portal_coords,
     backfill_publish_fields,
     bump_republish,
     remember_price,
@@ -68,6 +69,9 @@ def persist_listings(
             db["users"][username]["sessions"][session_id].get("house_ids", [])
         )
 
+        country = db["users"][username].get("country")
+        session_province = db["users"][username]["sessions"][session_id].get("province")
+
         new_ids: List[str] = []
         matched_hids: set = set()
 
@@ -86,7 +90,7 @@ def persist_listings(
                 # A house that reappears after being marked removed was
                 # re-published by the agent → count it.
                 was_removed = house.get("status") == "removed"
-                _merge(house, listing, now)
+                _merge(house, listing, now, country, session_province)
                 if was_removed:
                     bump_republish(house)
                 house["status"] = "active"
@@ -95,7 +99,7 @@ def persist_listings(
                 new_ids.append(hid)
             else:
                 hid = str(uuid.uuid4())
-                db["houses"][hid] = _new_house(hid, listing, session_id, listing.get("search_engine", ""), now)
+                db["houses"][hid] = _new_house(hid, listing, session_id, listing.get("search_engine", ""), now, session_province, country)
                 matched_hids.add(hid)
                 new_ids.append(hid)
 
@@ -144,10 +148,11 @@ def persist_listings(
     atomic_update(update)
 
 
-def _merge(house: dict, listing: dict, now: str) -> None:
+def _merge(house: dict, listing: dict, now: str, country: str = None, province: str = None) -> None:
     """Update a house record's mutable fields from a fresh listing.
 
-    Does NOT touch user-set fields (review, notes, manual_address, lat, lng)
+    Does NOT touch user-set fields (review, notes, manual_address); lat/lng
+    change only when the portal published coordinates (they beat geocoding).
     nor the publish-tracking fields (first_published_at, republish_count).
     """
     remember_price(house, listing.get("price"), now)
@@ -155,12 +160,13 @@ def _merge(house: dict, listing: dict, now: str) -> None:
     # sync_mutable_fields() below overwrites ``published_at`` with the new one.
     advance_first_published(house, listing.get("published_at"))
     sync_mutable_fields(house, listing)
+    apply_portal_coords(house, listing, country, house.get("province") or province)
     if listing.get("_entity_id"):
         house["remax_entity_id"] = str(listing["_entity_id"])
     house["last_updated"] = now
 
 
-def _new_house(hid: str, listing: dict, session_id: str, engine: str, now: str) -> dict:
+def _new_house(hid: str, listing: dict, session_id: str, engine: str, now: str, province: str = None, country: str = None) -> dict:
     """Create a new house record from a scraped listing."""
     house = {
         "internal_id": hid,
@@ -178,6 +184,7 @@ def _new_house(hid: str, listing: dict, session_id: str, engine: str, now: str) 
         "expenses": listing.get("expenses"),
         "expenses_currency": listing.get("expenses_currency"),
         "address": listing.get("address"),
+        "province": province,
         "covered_m2": listing.get("covered_m2"),
         "total_m2": listing.get("total_m2"),
         "floor": listing.get("floor"),
@@ -200,10 +207,11 @@ def _new_house(hid: str, listing: dict, session_id: str, engine: str, now: str) 
         "review": None,
         "notes": None,
         "manual_address": None,
-        "lat": listing.get("lat"),
-        "lng": listing.get("lng"),
+        "lat": None,
+        "lng": None,
         "geocode_failed": False,
     }
+    apply_portal_coords(house, listing, country, province)
     if engine == "remax" and listing.get("_entity_id"):
         house["remax_entity_id"] = str(listing["_entity_id"])
     # Sets first_published_at (portal date, else now) and republish_count = 0.

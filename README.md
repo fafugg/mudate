@@ -10,7 +10,7 @@ Filter, review, map, and export properties — all from a single self-hosted web
 - **Multi-engine scraping** — Zonaprop, Argenprop, MercadoLibre, and Remax via Playwright (stealth mode)
 - **Tracks price history** — every price change is recorded per property
 - **Tracks original publication date** — a stable "first posted" date and re-post counter survive re-scrapes and merges; the detail panel shows how many days the listing has been up
-- **Geocodes addresses** and shows pins on an interactive map (Leaflet + Georef)
+- **Geocodes addresses** within each search's province and shows pins on an interactive map (Leaflet + Georef)
 - **Filter & sort** by review, type, status, price, m², provider, and more
 - **Review system** — mark properties as Interesting, Contact, Discard, Unsure, or Duplicate
 - **Deduplication** — fuzzy address matching removes cross-engine duplicates; same-engine reactivation detection merges re-listed properties
@@ -205,8 +205,8 @@ GEOAPIFY_API_KEY=your_key_here uvicorn main:app --host 0.0.0.0 --port 8010
 
 ## How to Use
 
-1. **Enter a username** — no password, just a name to separate your data from others on the same instance.
-2. **Create a search** — paste a filter URL from Zonaprop, Argenprop, MercadoLibre, or Remax (the path after the domain, e.g. `/inmuebles-venta-palermo-capital-federal-argentina.html`).
+1. **Enter a username** — no password, just a name to separate your data from others. When creating a user, enter its required country.
+2. **Create a search** — enter its required province and paste a filter URL from Zonaprop, Argenprop, MercadoLibre, or Remax. You can later edit the province via the source editor and the country from the sessions menu.
 3. **Click Actualizar** — the scraper runs in the background and populates the table.
 4. **Review listings** — use the filter bar, open property details, add notes, mark reviews.
 5. **Open the map** — addresses are geocoded automatically when you switch to map view.
@@ -271,7 +271,9 @@ docker compose up --build   # rebuilds the image with the latest code
 
 - **Single-user friendly** — the JSON database works well for personal use or a small group. It is not designed for many concurrent users writing at the same time.
 - **Scraper fragility** — if Zonaprop, Argenprop, MercadoLibre, or Remax update their HTML structure, selectors in the corresponding scraper files may need to be updated.
-- **Geocoding** — [Georef](https://www.argentina.gob.ar/georef) is the default, with conservative rate and quota limits; large sessions take time. Matches require a street number and locality context and may be approximate. Previously failed addresses can be retried using **Geocodificar todas las búsquedas** or the session's geocode action. Provider outages and quota errors remain retryable. Optional Geoapify/OpenCage keys send addresses to those providers. Cache and quota files are stored next to `db.json`; keep them on the persistent volume.
+- **Geocoding** — [Georef](https://www.argentina.gob.ar/georef) is the default, with conservative rate and quota limits; large sessions take time. Matches require a street number and a compatible province and may be approximate. Previously failed addresses can be retried using **Geocodificar todas las búsquedas** or the session's geocode action. Provider outages and quota errors remain retryable. Optional Geoapify/OpenCage keys send addresses to those providers. Cache and quota files are stored next to `db.json`; keep them on the persistent volume.
+- **Province validation** — each search map hides coordinates outside its selected province or that cannot be checked; coordinates remain in the database. The **Ver todo** view retains all pins, including unverified ones. Argentina is currently the only country supported for geocoding/boundary checks. Buenos Aires province and CABA are distinct. Boundaries are the bundled Georef/IGN data; being inside a province does not guarantee a precise address match.
+- **Location backfill** — on first startup of this version, an existing database is backed up as `<DB_PATH>.before-location-backfill-<timestamp>.json`. All existing houses receive `province: Buenos Aires`; the `facu` user receives `country: Argentina` and its searches receive `province: Buenos Aires`. The migration runs once, without changing coordinates; older imported backups are migrated as well. A new empty database is marked as migrated before any users or houses are added.
 - **Public Nominatim** — automated geocoding does not use `nominatim.openstreetmap.org`. Its [usage policy](https://operations.osmfoundation.org/policies/nominatim/) discourages large or regular bulk requests; a self-hosted or third-party endpoint can be configured instead.
 - **Argentina only** — geocoding is scoped to Argentina. Adapting to other countries requires changes in `geocoder.py`.
 

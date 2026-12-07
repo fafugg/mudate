@@ -27,6 +27,11 @@ function app() {
     // ── Core state ───────────────────────────────────────────────────────────
     screen: 'login',
     username: '',
+    userCountry: '',
+    countryModalOpen: false,
+    countryMode: 'create',
+    countryInput: '',
+    countryError: '',
     sessions: [],
     currentSession: null,
     isAllView: false,
@@ -36,6 +41,7 @@ function app() {
     modalType: null,
     newFilter: '',
     newLabel: '',
+    newProvince: '',
     newSources: [],
     newSourceEngine: '',
 
@@ -62,6 +68,7 @@ function app() {
     switchingView: false,
     cardView: false,
     _editSources: [],
+    _editProvince: '',
     _editSourceEngine: '',
     _editSourceFilter: '',
     sortBy: 'search_engine_id',
@@ -533,6 +540,8 @@ function app() {
       this.stopPolling();
       this.stopGeocoding();
       this.username = '';
+      this.userCountry = '';
+      this.countryModalOpen = false;
       this.sessions = [];
       this.currentSession = null;
       this.isAllView = false;
@@ -586,29 +595,45 @@ function app() {
       this.loading = true;
       try {
         const data = await api('GET', `/users/${this.username}`);
+        this.sessions = data.sessions || [];
         if (data.is_new) {
-          this.loading = false;
-          this.showConfirm(
-            'Crear usuario',
-            `El usuario "${this.username}" no existe. ¿Querés crearlo?`,
-            // Synchronous state change only: GET /users/{username} never
-            // creates the user, so there is nothing to await here. Setting
-            // `loading` inside this callback would strand the full-screen
-            // overlay, because handleConfirm() runs actions outside any
-            // try/finally that could clear it.
-            () => {
-              this.sessions = data.sessions || [];
-              this.screen = 'sessions';
-              window.scrollTo(0, 0);
-            }
-          );
+          this.openCountryModal('create');
           return;
         }
-        this.sessions = data.sessions || [];
+        if (!data.country?.trim()) {
+          this.openCountryModal('setup');
+          return;
+        }
+        this.userCountry = data.country;
         this.screen = 'sessions';
         window.scrollTo(0, 0);
       } catch (e) { this.showToast('Error al conectar con el servidor.', 'error'); }
       finally { this.loading = false; }
+    },
+
+    openCountryModal(mode = 'edit') {
+      this.sessionsActionsOpen = false;
+      this.countryMode = mode;
+      this.countryInput = mode === 'edit' ? this.userCountry : '';
+      this.countryError = '';
+      this.countryModalOpen = true;
+      this.$nextTick(() => this.$refs.countryInput?.focus());
+    },
+
+    async saveCountry() {
+      const country = this.countryInput.trim();
+      if (!country || this.loading) return;
+      this.loading = true;
+      this.countryError = '';
+      try {
+        await api(this.countryMode === 'create' ? 'POST' : 'PUT', `/users/${this.username}`, { country });
+        this.userCountry = country;
+        this.countryModalOpen = false;
+        this.screen = 'sessions';
+        window.scrollTo(0, 0);
+      } catch (e) {
+        this.countryError = e.message || 'No se pudo guardar el país.';
+      } finally { this.loading = false; }
     },
 
     async selectSession(sessionId) {
@@ -669,12 +694,13 @@ function app() {
 
     // ── Session CRUD ─────────────────────────────────────────────────────────
     async createSession() {
-      if (this.newSources.length === 0) return;
+      if (this.newSources.length === 0 || !this.newProvince.trim()) return;
       this.loading = true; this.loadingMsg = 'Creando búsqueda...';
       try {
         const session = await api('POST', `/users/${this.username}/sessions`, {
           search_sources: this.newSources,
           label: this.newLabel || null,
+          province: this.newProvince.trim(),
         });
         this.closeModal();
         await this.selectSession(session.id);
@@ -797,7 +823,7 @@ function app() {
       const token = ++this._bulkGeocodeToken;
       const targets = [...this.sessions];
       const isCurrent = () => token === this._bulkGeocodeToken && username === this.username;
-      let completed = 0, alreadyDone = 0, failed = 0, stopped = false;
+      let completed = 0, alreadyDone = 0, failed = 0, stopped = false, firstError = '';
       this.sessionsActionsOpen = false;
       this.bulkGeocode = { running: true, completed: 0, total: targets.length, currentLabel: '', progress: 0, totalAddresses: 0 };
 
@@ -813,6 +839,7 @@ function app() {
               started = await api('POST', `/users/${username}/sessions/${session.id}/geocode?force=true`);
             } catch (e) {
               if (!isCurrent()) return;
+              if (!firstError) firstError = e.message || '';
               failed++;
               break;
             }
@@ -858,7 +885,7 @@ function app() {
         }
         if (!isCurrent()) return;
         const summary = `${completed} búsquedas procesadas, ${alreadyDone} sin direcciones pendientes${failed ? `, ${failed} con error` : ''}.`;
-        this.showToast(`${stopped ? 'Geocodificación detenida' : 'Geocodificación completa'}: ${summary}`, failed || stopped ? 'error' : 'success');
+        this.showToast(`${stopped ? 'Geocodificación detenida' : 'Geocodificación completa'}: ${summary}${firstError ? ` ${firstError}` : ''}`, failed || stopped ? 'error' : 'success');
       } finally {
         if (isCurrent()) {
           this.bulkGeocode.running = false;
@@ -1034,6 +1061,7 @@ function app() {
       h.lat = null;
       h.lng = null;
       h.geocode_failed = false;
+      h.geocode_scope_status = 'missing';
       h.geocode_provider = null;
       h.geocode_precision = null;
       h.geocode_attribution = null;
@@ -1068,7 +1096,9 @@ function app() {
     async _geocodeSingleHouseForModal(houseId) {
       this._geocodingDetailHouseId = houseId;
       try {
-        const data = await api('POST', `/houses/${houseId}/geocode`);
+        const scope = new URLSearchParams({ username: this.username });
+        if (this.currentSession?.id) scope.set('session_id', this.currentSession.id);
+        const data = await api('POST', `/houses/${houseId}/geocode?${scope}`);
         if (data.already_done) { this._geocodingDetailHouseId = null; return; }
         const runId = data.run_id;
         const poll = async () => {
@@ -1079,17 +1109,19 @@ function app() {
             } else {
               this._geocodingDetailHouseId = null;
               if ((status.status === 'done' || status.status === 'partial') && this.detailHouse?.internal_id === houseId) {
-                const updated = await api('GET', `/houses/${houseId}`);
+                const updated = await api('GET', `/houses/${houseId}?${scope}`);
                 Object.assign(this.detailHouse, {
                   lat: updated.lat, lng: updated.lng, geocode_failed: updated.geocode_failed,
                   geocode_provider: updated.geocode_provider, geocode_precision: updated.geocode_precision,
                   geocode_attribution: updated.geocode_attribution, geocode_attribution_url: updated.geocode_attribution_url,
+                  geocode_scope_status: updated.geocode_scope_status,
                 });
                 const idx = this.houses.findIndex(h => h.internal_id === houseId);
                 if (idx !== -1) Object.assign(this.houses[idx], {
                   lat: updated.lat, lng: updated.lng, geocode_failed: updated.geocode_failed,
                   geocode_provider: updated.geocode_provider, geocode_precision: updated.geocode_precision,
                   geocode_attribution: updated.geocode_attribution, geocode_attribution_url: updated.geocode_attribution_url,
+                  geocode_scope_status: updated.geocode_scope_status,
                 });
                 this._invalidateCache();
                 // New coordinates just arrived while the fullscreen modal is
@@ -1102,7 +1134,7 @@ function app() {
           } catch (e) { this._geocodingDetailHouseId = null; }
         };
         setTimeout(poll, 1500);
-      } catch (e) { this._geocodingDetailHouseId = null; }
+      } catch (e) { this._geocodingDetailHouseId = null; this.showToast(e.message || 'Error al iniciar geocodificación.', 'error'); }
     },
 
     async _geocodeAfterAddressEdit() {
@@ -1146,6 +1178,7 @@ function app() {
       this.modalType = null;
       this.newFilter = '';
       this.newLabel = '';
+      this.newProvince = '';
       this.newSources = [];
       this.newSourceEngine = '';
       this._editSourceFilter = '';
@@ -1162,6 +1195,7 @@ function app() {
 
     openSourceEditor() {
       this._editSources = (this.currentSession?.search_sources || []).map(s => ({ ...s }));
+      this._editProvince = this.currentSession?.province || '';
       this._editSourceFilter = '';
       this._editSourceEngine = '';
       this.modalType = 'sourceEditor';
@@ -1184,9 +1218,19 @@ function app() {
     },
 
     async saveEditSources() {
+      if (!this._editProvince.trim()) return;
       try {
-        await api('PUT', `/users/${this.username}/sessions/${this.currentSession.id}`, { search_sources: this._editSources });
-        this.currentSession.search_sources = this._editSources;
+        const id = this.currentSession.id;
+        const provinceChanged = this.currentSession.province !== this._editProvince.trim();
+        if (provinceChanged) this.stopGeocoding();
+        await api('PUT', `/users/${this.username}/sessions/${id}`, { search_sources: this._editSources, province: this._editProvince.trim() });
+        const updated = await api('GET', `/users/${this.username}/sessions/${id}`);
+        this.currentSession = updated;
+        this.setHouses(updated.houses || []);
+        const summary = this.sessions.find(s => s.id === id);
+        if (summary) { summary.province = updated.province; summary.search_sources = updated.search_sources; }
+        if (provinceChanged) { this._geocodeAttemptedSession = null; this._geocodeAttemptedCount = -1; }
+        if (this.mapView && this._map) this.renderPins();
         this.closeModal();
         this.showToast('Fuentes actualizadas', 'success');
       } catch (e) { this.showToast('Error al guardar las fuentes.', 'error'); }
@@ -1316,7 +1360,7 @@ function app() {
         this.geocodeStatus = { status: 'running', message: 'Geocodificando…', progress: 0, total: 0 };
         this._geocodePoll = setInterval(() => this.pollGeocode(data.run_id), 2000);
         if (this.mapView) await this.initMap();
-      } catch (e) { this.showToast('Error al iniciar geocodificación.', 'error'); }
+      } catch (e) { this.showToast(e.message || 'Error al iniciar geocodificación.', 'error'); }
     },
 
     async clearGeodata() {

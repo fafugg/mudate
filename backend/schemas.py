@@ -9,11 +9,12 @@ Provides type-safe schemas for all API endpoints, enabling:
 from datetime import datetime
 from typing import Any, Dict, List, Optional, TypedDict
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, constr, field_validator
 
 # The review values the UI offers (frontend/constants.js — REVIEW_OPTIONS).
 # "" means "a revisar" (no decision yet).
 VALID_REVIEWS = ("", "en_duda", "interesante", "contactar", "descartada", "duplicado")
+LocationText = constr(strip_whitespace=True, min_length=1, max_length=120)
 
 
 def _check_review(value: Optional[str]) -> Optional[str]:
@@ -61,6 +62,7 @@ class HouseDict(TypedDict, total=False):
     expenses_currency: Optional[str]
     # Location
     address: Optional[str]
+    province: Optional[str]
     manual_address: Optional[str]
     lat: Optional[float]
     lng: Optional[float]
@@ -104,12 +106,18 @@ class CreateSessionRequest(BaseModel):
     """Request body for creating a new search session."""
     search_sources: List[SearchSource] = Field(..., description="List of search URLs to scrape")
     label: Optional[str] = Field(None, description="Optional custom label for the session")
+    province: LocationText = Field(..., description="Province of the search")
 
 
 class UpdateSessionRequest(BaseModel):
     """Request body for updating a session's filters or label."""
     search_sources: Optional[List[SearchSource]] = Field(None, description="Replace all search URLs")
     label: Optional[str] = Field(None, description="New label")
+    province: Optional[LocationText] = None
+
+
+class CountryRequest(BaseModel):
+    country: LocationText = Field(..., description="Country for this user")
 
 
 class UpdateHouseRequest(BaseModel):
@@ -144,6 +152,7 @@ class SessionSummary(BaseModel):
     last_executed: Optional[str] = None
     search_sources: List[Dict[str, str]] = []
     label: str
+    province: Optional[str] = None
     house_ids: List[str] = []
     active_count: int = 0
 
@@ -152,6 +161,7 @@ class UserResponse(BaseModel):
     """Response for GET /api/users/{username}."""
     username: str
     is_new: bool
+    country: Optional[str] = None
     sessions: List[SessionSummary] = []
 
 
@@ -162,6 +172,7 @@ class SessionResponse(BaseModel):
     last_executed: Optional[str] = None
     search_sources: List[Dict[str, str]] = []
     label: str
+    province: Optional[str] = None
     house_ids: List[str] = []
     houses: List[Dict[str, Any]] = []
 

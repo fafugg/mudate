@@ -169,13 +169,13 @@ const mapMethods = {
         existing.setLatLng([h.lat, h.lng]);
         existing.setStyle(this.markerStyle(h));
         existing.setTooltipContent(
-          `<b>${this.escHtml(h.manual_address || h.address || '')}</b><br>${this.escHtml(this.formatPrice(h.price, h.currency))}${h.geocode_precision === 'aproximada' ? '<br>Ubicación aproximada' : ''}`
+          `<b>${this.escHtml(h.manual_address || h.address || '')}</b><br>${this.escHtml(this.formatPrice(h.price, h.currency))}${h.geocode_precision === 'aproximada' ? '<br>Ubicación aproximada' : ''}${this.isAllView && h.geocode_scope_status === 'outside' ? '<br>Fuera de la provincia asignada' : this.isAllView && h.geocode_scope_status === 'unverified' ? '<br>Provincia sin verificar' : ''}`
         );
       } else {
         // Create new marker
         const marker = markRaw(L.circleMarker([h.lat, h.lng], this.markerStyle(h)));
         marker.bindTooltip(
-          `<b>${this.escHtml(h.manual_address || h.address || '')}</b><br>${this.escHtml(this.formatPrice(h.price, h.currency))}${h.geocode_precision === 'aproximada' ? '<br>Ubicación aproximada' : ''}`
+          `<b>${this.escHtml(h.manual_address || h.address || '')}</b><br>${this.escHtml(this.formatPrice(h.price, h.currency))}${h.geocode_precision === 'aproximada' ? '<br>Ubicación aproximada' : ''}${this.isAllView && h.geocode_scope_status === 'outside' ? '<br>Fuera de la provincia asignada' : this.isAllView && h.geocode_scope_status === 'unverified' ? '<br>Provincia sin verificar' : ''}`
         );
         markRaw(marker._tooltip);
         // Desktop multi-select: Ctrl/Cmd+click toggles the pin in/out of the
@@ -706,6 +706,7 @@ const mapMethods = {
           { method: 'POST' }
         );
         const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'No se pudo geocodificar.');
         if (!data.already_done && data.run_id) {
           this._geocodeRunId = data.run_id;
           this._geocodeRunOwned = !data.already_running;
@@ -716,7 +717,7 @@ const mapMethods = {
           this._geocodeAttemptedSession = sid;
           this._geocodeAttemptedCount = needsGeocode.length;
         }
-      } catch (e) { /* show map anyway; retry is allowed on next open */ }
+      } catch (e) { this.showToast(e.message || 'No se pudo geocodificar.', 'error'); }
     }
     await this.initMap();
   },
@@ -787,6 +788,7 @@ const mapMethods = {
       h.geocode_precision = u.geocode_precision;
       h.geocode_attribution = u.geocode_attribution;
       h.geocode_attribution_url = u.geocode_attribution_url;
+      h.geocode_scope_status = u.geocode_scope_status;
     }
     this._invalidateCache();
   },

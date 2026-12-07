@@ -9,7 +9,8 @@ import logging
 from typing import Dict, List
 
 from config import settings
-from geocoder import GeocodeResult, geocode, save_geocache
+from geocoder import GeocodeResult, GeocodingRunContext, geocode, save_geocache
+from location_scope import coordinate_status, resolve_scope, scoped_house
 from storage import _now, atomic_update, read_db
 
 # Flush pending results to db.json every N geocoded houses. The old code did
@@ -21,7 +22,8 @@ _FLUSH_EVERY = 10
 logger = logging.getLogger(__name__)
 
 
-async def run_geocode(house_ids: List[str], run_id: str, runs: Dict, force: bool = False) -> None:
+async def run_geocode(house_ids: List[str], run_id: str, runs: Dict, *, country: str,
+                      province: str, username: str, session_id: str = None, force: bool = False) -> None:
     """Geocode a list of houses concurrently.
 
     Up to settings.geocode_batch_size houses run at the same time. Within each
@@ -33,16 +35,21 @@ async def run_geocode(house_ids: List[str], run_id: str, runs: Dict, force: bool
     completed = 0
     temporary_errors = 0
     sem = asyncio.Semaphore(settings.geocode_batch_size)
+    provider_context = GeocodingRunContext()
     lock = asyncio.Lock()  # guards `completed` counter and run status updates
 
     # Read the DB ONCE for the whole run (address lookups).
     db = read_db()
     addresses: Dict[str, str] = {}
+    original_coords = {}
+    original_provinces = {}
     for hid in house_ids:
         house = db["houses"].get(hid) or {}
         addr = house.get("manual_address") or house.get("address")
         if addr:
             addresses[hid] = addr
+            original_coords[hid] = (house.get("lat"), house.get("lng"))
+            original_provinces[hid] = house.get("province")
 
     pending: Dict[str, GeocodeResult] = {}
     run = runs[run_id]
@@ -57,24 +64,42 @@ async def run_geocode(house_ids: List[str], run_id: str, runs: Dict, force: bool
         applied = []
 
         def _save(db: dict) -> None:
+            user = db.get("users", {}).get(username, {})
+            current_session = user.get("sessions", {}).get(session_id) if session_id else None
+            if session_id and current_session is None:
+                return
+            current_country = user.get("country")
             for hid, result in batch.items():
                 house = db["houses"].get(hid)
+                if session_id and hid not in current_session.get("house_ids", []):
+                    continue
                 if house is None or (house.get("manual_address") or house.get("address")) != addresses.get(hid):
                     continue  # Address was edited or the house was deleted during the request.
-                if house.get("lat") is not None and house.get("lng") is not None:
+                current_province = current_session.get("province") if session_id else house.get("province")
+                if resolve_scope(current_country, current_province) != resolve_scope(country, province):
+                    continue  # Country or province changed during the request.
+                if not session_id and house.get("province") != original_provinces.get(hid):
+                    continue
+                if (house.get("lat"), house.get("lng")) != original_coords.get(hid):
                     continue  # Another run or a manual change already located it.
-                house["lat"] = result.lat
-                house["lng"] = result.lng
-                house["geocode_failed"] = result.lat is None and not result.temporary_error
-                house["geocode_provider"] = result.provider
-                house["geocode_precision"] = result.precision
-                house["geocode_attribution"] = result.source_attribution
-                house["geocode_attribution_url"] = result.source_url
-                applied.append({"internal_id": hid, "lat": result.lat, "lng": result.lng,
+                if result.lat is not None and coordinate_status(result.lat, result.lng, country, province) == "verified":
+                    house["lat"] = result.lat
+                    house["lng"] = result.lng
+                    house["geocode_provider"] = result.provider
+                    house["geocode_precision"] = result.precision
+                    house["geocode_attribution"] = result.source_attribution
+                    house["geocode_attribution_url"] = result.source_url
+                    house["geocode_failed"] = False
+                else:
+                    # Preserve old coordinates, even if they are outside scope.
+                    house["geocode_failed"] = not result.temporary_error
+                visible = scoped_house(house, country, province, hide_unsafe=bool(session_id))
+                applied.append({"internal_id": hid, "lat": visible.get("lat"), "lng": visible.get("lng"),
                                 "geocode_failed": house["geocode_failed"],
-                                "geocode_provider": result.provider, "geocode_precision": result.precision,
-                                "geocode_attribution": result.source_attribution,
-                                "geocode_attribution_url": result.source_url})
+                                "geocode_scope_status": visible["geocode_scope_status"],
+                                "geocode_provider": house.get("geocode_provider"), "geocode_precision": house.get("geocode_precision"),
+                                "geocode_attribution": house.get("geocode_attribution"),
+                                "geocode_attribution_url": house.get("geocode_attribution_url")})
 
         atomic_update(_save)
         pending.clear()  # only after the write succeeded
@@ -92,7 +117,7 @@ async def run_geocode(house_ids: List[str], run_id: str, runs: Dict, force: bool
             address = addresses.get(hid)
             if address:
                 try:
-                    result = await geocode(address, force=force)
+                    result = await geocode(address, country, province, force=force, run_context=provider_context)
                 except Exception:
                     logger.exception("Unexpected geocoding failure")
                     result = GeocodeResult(temporary_error=True)

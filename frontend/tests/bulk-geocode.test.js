@@ -9,6 +9,7 @@ function makeApp(api, fetch = async () => ({})) {
     api, fetch, console, URL,
     setTimeout: fn => { queueMicrotask(fn); return 1; },
     clearInterval: () => {},
+    window: { scrollTo: () => {} },
     localStorage: { getItem: () => null },
     VISIBLE_COLUMNS_DEFAULTS: {}, MAP_LEGEND: [],
   });
@@ -19,6 +20,8 @@ function makeApp(api, fetch = async () => ({})) {
   component.username = 'ana';
   component.sessions = ['a', 'b', 'c'].map(id => ({ id, label: id }));
   component.showToast = (message, type) => { component.toast = { message, type }; };
+  component.$refs = {};
+  component.$nextTick = fn => { if (fn) fn(); };
   return component;
 }
 
@@ -108,4 +111,37 @@ test('geocoding source attribution is escaped and only safe links are used', () 
   component._syncGeocodeAttribution(map, [{ geocode_attribution: 'Source', geocode_attribution_url: 'https://example.com' }], '_mapSourceAttributions');
   assert.deepEqual(removed, ['&lt;source&gt;']);
   assert.match(added[1], /href="https:\/\/example.com\/"/);
+});
+
+test('new user must enter country before continuing and it is persisted', async () => {
+  const calls = [];
+  const component = makeApp(async (method, url, body) => {
+    calls.push({ method, url, body });
+    return method === 'GET' ? { is_new: true, sessions: [] } : { ok: true };
+  });
+  await component.login();
+  assert.equal(component.countryModalOpen, true);
+  assert.equal(component.screen, 'login');
+  component.countryInput = '   ';
+  await component.saveCountry();
+  assert.equal(calls.length, 1);
+  component.countryInput = ' Argentina ';
+  await component.saveCountry();
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].body.country, 'Argentina');
+  assert.equal(component.screen, 'sessions');
+});
+
+test('new search requires province and sends the trimmed value', async () => {
+  const calls = [];
+  const component = makeApp(async (method, url, body) => { calls.push({ method, url, body }); return { id: 's' }; });
+  component.newSources = [{ engine: 'remax', filter: '/test' }];
+  component.newProvince = ' ';
+  await component.createSession();
+  assert.equal(calls.length, 0);
+  component.newProvince = ' Buenos Aires ';
+  component.selectSession = async () => {};
+  component.triggerRun = async () => {};
+  await component.createSession();
+  assert.equal(calls[0].body.province, 'Buenos Aires');
 });

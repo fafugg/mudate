@@ -2,6 +2,8 @@
 db.json
 db.json.*
 data/
+!backend/data/
+!backend/data/**
 
 # ── Python ────────────────────────────────────────────────────────────────────
 __pycache__/

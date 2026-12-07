@@ -15,6 +15,8 @@ while ``first_published_at`` is the *original* one and is stable forever.
 import logging
 from typing import Any, Dict, Optional
 
+from location_scope import coordinate_status
+from scrapers.portal_coords import to_coords
 from storage import atomic_update
 
 logger = logging.getLogger(__name__)
@@ -128,6 +130,30 @@ def sync_mutable_fields(house: Dict[str, Any], source: Dict[str, Any]) -> None:
             house[field] = incoming
         else:
             house[field] = value
+
+
+def apply_portal_coords(house: Dict[str, Any], source: Dict[str, Any],
+                        country: Optional[str] = None,
+                        province: Optional[str] = None) -> bool:
+    """Take the coordinates a portal published for a listing.
+
+    Portal coordinates win over geocoded ones: they are the pin the advertiser
+    set, not a guess from the address text.  A point outside the search's
+    province is ignored so a bad pin can never move a house out of scope.
+    Returns True when the house was updated.
+    """
+    coords = to_coords(source.get("lat"), source.get("lng"))
+    if not coords:
+        return False
+    if coordinate_status(coords[0], coords[1], country, province) == "outside":
+        return False
+    house["lat"], house["lng"] = coords
+    house["geocode_provider"] = "portal"
+    house["geocode_precision"] = "exact"
+    house["geocode_failed"] = False
+    house.pop("geocode_attribution", None)
+    house.pop("geocode_attribution_url", None)
+    return True
 
 
 def migrate_publish_fields() -> int:

@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
@@ -23,6 +24,7 @@ import httpx
 from filelock import FileLock
 
 from config import settings
+from location_scope import coordinate_status, normalize, resolve_scope
 
 logger = logging.getLogger(__name__)
 GEOCACHE_PATH = settings.db_path + ".geocache.json"
@@ -31,7 +33,7 @@ _GEOREF = "https://apis.datos.gob.ar/georef/api/v2.1/direcciones"
 _GEOAPIFY = "https://api.geoapify.com/v1/geocode/search"
 _OPENCAGE = "https://api.opencagedata.com/geocode/v1/json"
 _NEGATIVE_TTL = timedelta(days=7)
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 _MISS = object()
 _geocache: Optional[dict] = None
 _geocache_guard = threading.Lock()
@@ -39,6 +41,7 @@ _geocache_dirty = False
 _http: Optional[httpx.AsyncClient] = None
 _inflight = {}
 _blocked_until = {}
+_run_context = ContextVar("geocoding_run_context", default=None)
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,13 @@ class GeocodeResult:
 
 class ProviderUnavailable(Exception):
     pass
+
+
+class GeocodingRunContext:
+    """Provider failures shared by lookups within one geocoding run."""
+
+    def __init__(self):
+        self.unavailable = set()
 
 
 def _get_http() -> httpx.AsyncClient:
@@ -102,7 +112,10 @@ def _reserve(provider: str, interval: float, minute_limit: int, hour_limit: int,
 
 
 async def _request(provider: str, url: str, params: dict, limits: tuple) -> dict:
+    context = _run_context.get()
     try:
+        if context and provider in context.unavailable:
+            raise ProviderUnavailable("provider unavailable for this run")
         if time.time() < _blocked_until.get(provider, 0):
             raise ProviderUnavailable("provider cooling down")
         while True:
@@ -110,6 +123,8 @@ async def _request(provider: str, url: str, params: dict, limits: tuple) -> dict
             if not wait:
                 break
             await asyncio.sleep(wait)
+            if context and provider in context.unavailable:
+                raise ProviderUnavailable("provider unavailable for this run")
         if time.time() < _blocked_until.get(provider, 0):
             raise ProviderUnavailable("provider cooling down")
         response = await _get_http().get(url, params=params, headers={"User-Agent": settings.nominatim_ua})
@@ -122,8 +137,12 @@ async def _request(provider: str, url: str, params: dict, limits: tuple) -> dict
             raise ValueError("invalid response")
         return data
     except ProviderUnavailable:
+        if context:
+            context.unavailable.add(provider)
         raise
     except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError) as exc:
+        if context:
+            context.unavailable.add(provider)
         if isinstance(exc, httpx.RequestError) or (
             isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
         ):
@@ -162,23 +181,20 @@ def _address_street(text: str) -> str:
 
 def _address_parts(address: str):
     parts = [p.strip() for p in _clean(address).split(",") if p.strip()]
-    if len(parts) < 2:
+    if not parts:
         return None
     street = re.split(r"\b(?:entre|esquina)\b", parts[0], maxsplit=1, flags=re.I)[0]
     numbers = re.findall(r"\b\d+\b", street)
     if not numbers or not _address_street(street):
         return None
     context = [p for p in parts[1:] if _normal(p) not in {"argentina", "republica argentina", "gba", "gba norte", "gba sur", "gba oeste"}]
-    if not context:
-        return None
     return street, int(numbers[-1]), context
 
 
 def _coords(lat, lng) -> Optional[Tuple[float, float]]:
     try:
         lat, lng = float(lat), float(lng)
-        # Broad geographic guard, not a substitute for locality matching.
-        if math.isfinite(lat) and math.isfinite(lng) and -56 <= lat <= -21 and -74 <= lng <= -53:
+        if math.isfinite(lat) and math.isfinite(lng) and -90 <= lat <= 90 and -180 <= lng <= 180:
             return lat, lng
     except (TypeError, ValueError):
         pass
@@ -214,15 +230,14 @@ def _province(context: list) -> Optional[str]:
     return None
 
 
-def _choose_georef(data: dict, street: str, number: int, context: list, area: Optional[str]) -> Optional[GeocodeResult]:
+def _choose_georef(data: dict, street: str, number: int, context: list, area: Optional[str], country: str, province: str) -> Optional[GeocodeResult]:
     candidates = data.get("direcciones")
     if not isinstance(candidates, list):
         raise ProviderUnavailable("invalid Georef response")
     if len(candidates) >= 100:
         return None  # The response may be truncated; unseen matches could be ambiguous.
     expected_street = _address_street(street)
-    province = _province(context)
-    wanted_province = _normal(province) if province else None
+    wanted_province = _normal(province)
     wanted_area = _normal(area) if area else None
     points = set()
     for item in candidates:
@@ -233,14 +248,14 @@ def _choose_georef(data: dict, street: str, number: int, context: list, area: Op
         if str((item.get("altura") or {}).get("valor")) != str(number):
             continue
         names = _admin_names(item)
-        if wanted_province and _normal((item.get("provincia") or {}).get("nombre")) != wanted_province:
+        if _normal((item.get("provincia") or {}).get("nombre")) != wanted_province:
             continue
         if wanted_area and wanted_area not in names:
             continue
         if not _matches_context(context, names):
             continue
         coords = _coords((item.get("ubicacion") or {}).get("lat"), (item.get("ubicacion") or {}).get("lon"))
-        if coords:
+        if coords and coordinate_status(*coords, country, province) == "verified":
             points.add(coords)
     # Multiple plausible locations are not a safe automatic match.
     if len(points) != 1:
@@ -249,18 +264,18 @@ def _choose_georef(data: dict, street: str, number: int, context: list, area: Op
     return GeocodeResult(lat, lng, "georef", "aproximada")
 
 
-async def _georef(address: str) -> Optional[GeocodeResult]:
+async def _georef(address: str, country: str, province: str) -> Optional[GeocodeResult]:
     parts = _address_parts(address)
     if not parts:
         return None
     street, number, context = parts
-    province = _province(context)
+    stated_province = _province(context)
+    if stated_province and normalize(stated_province) != normalize(province):
+        return None
     remaining = [p for p in context if _normal(p) not in {
         _normal(province or ""), "caba", "capital federal", "ciudad autonoma de buenos aires"}]
     area = remaining[-1] if remaining else None
-    params = {"direccion": _clean(address).split(",", 1)[0].strip(), "max": 100}
-    if province:
-        params["provincia"] = province
+    params = {"direccion": _clean(address).split(",", 1)[0].strip(), "max": 100, "provincia": province}
     if area:
         params["departamento"] = area
     # A locality is not always a department; try both without dropping context.
@@ -270,20 +285,20 @@ async def _georef(address: str) -> Optional[GeocodeResult]:
             params.pop("localidad", None)
             params[field] = area
         data = await _request("georef", _GEOREF, params, (1.9, 38, 1900, 9000))
-        result = _choose_georef(data, street, number, context, area)
+        result = _choose_georef(data, street, number, context, area, country, province)
         if result:
             return result
     return None
 
 
-async def _geoapify(address: str) -> Optional[GeocodeResult]:
+async def _geoapify(address: str, country: str, province: str) -> Optional[GeocodeResult]:
     if not settings.geoapify_api_key:
         return None
     parts = _address_parts(address)
     if not parts:
         return None
     data = await _request("geoapify", _GEOAPIFY, {
-        "text": address, "filter": "countrycode:ar", "format": "json", "limit": 5,
+        "text": f"{address}, {province}, {country}", "filter": "countrycode:ar", "format": "json", "limit": 5,
         "lang": "es", "apiKey": settings.geoapify_api_key,
     }, (0.25, 240, 10000, 2800))
     results = data.get("results") if isinstance(data, dict) else None
@@ -293,7 +308,7 @@ async def _geoapify(address: str) -> Optional[GeocodeResult]:
     valid = {}
     for item in results:
         rank = item.get("rank") or {}
-        if (item.get("country_code") != "ar" or item.get("result_type") != "building"
+        if (item.get("country_code") != "ar" or normalize(item.get("state")) != normalize(province) or item.get("result_type") != "building"
                 or str(item.get("housenumber")) != str(number)
                 or _street_name(item.get("street", "")) != _address_street(street)
                 or (rank.get("confidence") or 0) < 0.8):
@@ -305,7 +320,7 @@ async def _geoapify(address: str) -> Optional[GeocodeResult]:
         source = item.get("datasource") or {}
         attribution = source.get("attribution")
         url = source.get("url")
-        if coords and isinstance(attribution, str) and attribution.strip():
+        if coords and coordinate_status(*coords, country, province) == "verified" and isinstance(attribution, str) and attribution.strip():
             try:
                 parsed = urlparse(url) if isinstance(url, str) else None
             except ValueError:
@@ -318,14 +333,14 @@ async def _geoapify(address: str) -> Optional[GeocodeResult]:
     return GeocodeResult(lat, lng, "geoapify", "aproximada", source_attribution=attribution, source_url=url)
 
 
-async def _opencage(address: str) -> Optional[GeocodeResult]:
+async def _opencage(address: str, country: str, province: str) -> Optional[GeocodeResult]:
     if not settings.opencage_api_key:
         return None
     parts = _address_parts(address)
     if not parts:
         return None
     data = await _request("opencage", _OPENCAGE, {
-        "q": address + ", Argentina", "key": settings.opencage_api_key,
+        "q": f"{address}, {province}, {country}", "key": settings.opencage_api_key,
         "limit": 5, "countrycode": "ar", "no_annotations": 1, "language": "es",
     }, (1.1, 50, 3000, 2000))
     results = data.get("results") if isinstance(data, dict) else None
@@ -335,7 +350,7 @@ async def _opencage(address: str) -> Optional[GeocodeResult]:
     valid = set()
     for item in results:
         comp = item.get("components") or {}
-        if (comp.get("country_code") != "ar" or str(comp.get("house_number")) != str(number)
+        if (comp.get("country_code") != "ar" or normalize(comp.get("state")) != normalize(province) or str(comp.get("house_number")) != str(number)
                 or _street_name(comp.get("road", "")) != _address_street(street)):
             continue
         admins = {_normal(comp.get(k, "")) for k in ("city", "town", "village", "county", "state", "suburb", "state_district")}
@@ -343,7 +358,7 @@ async def _opencage(address: str) -> Optional[GeocodeResult]:
             continue
         geo = item.get("geometry") or {}
         coords = _coords(geo.get("lat"), geo.get("lng"))
-        if coords:
+        if coords and coordinate_status(*coords, country, province) == "verified":
             valid.add(coords)
     if len(valid) != 1:
         return None
@@ -351,7 +366,7 @@ async def _opencage(address: str) -> Optional[GeocodeResult]:
     return GeocodeResult(lat, lng, "opencage", "aproximada")
 
 
-async def _nominatim(address: str) -> Optional[GeocodeResult]:
+async def _nominatim(address: str, country: str, province: str) -> Optional[GeocodeResult]:
     url = settings.nominatim_url
     if not url:
         return None
@@ -362,7 +377,7 @@ async def _nominatim(address: str) -> Optional[GeocodeResult]:
     parts = _address_parts(address)
     if not parts:
         return None
-    data = await _request("nominatim", url, {"q": address + ", Argentina", "format": "json", "limit": 5,
+    data = await _request("nominatim", url, {"q": f"{address}, {province}, {country}", "format": "json", "limit": 5,
                                                "countrycodes": "ar", "addressdetails": 1},
                           (1.1, 50, 3000, 10000))
     if not isinstance(data, list):
@@ -372,11 +387,12 @@ async def _nominatim(address: str) -> Optional[GeocodeResult]:
     for item in data:
         comp = item.get("address") or {}
         admins = {_normal(comp.get(k, "")) for k in ("city", "town", "village", "county", "state", "suburb", "city_district")}
-        if (str(comp.get("house_number")) != str(number) or _street_name(comp.get("road", "")) != _address_street(street)
+        if (comp.get("country_code") != "ar" or normalize(comp.get("state")) != normalize(province)
+                or str(comp.get("house_number")) != str(number) or _street_name(comp.get("road", "")) != _address_street(street)
                 or not _matches_context(context, admins)):
             continue
         coords = _coords(item.get("lat"), item.get("lon"))
-        if coords:
+        if coords and coordinate_status(*coords, country, province) == "verified":
             valid.add(coords)
     if len(valid) != 1:
         return None
@@ -398,8 +414,8 @@ def _geocache_load() -> dict:
     return _geocache
 
 
-def _geocache_key(address: str) -> str:
-    return _clean(address).lower()
+def _geocache_key(address: str, country: str, province: str) -> str:
+    return json.dumps([normalize(country), normalize(province), normalize(_clean(address))], ensure_ascii=False)
 
 
 def _failure_is_fresh(entry: dict) -> bool:
@@ -464,31 +480,51 @@ def save_geocache() -> None:
             logger.warning("No se pudo guardar el geocache: %s", exc)
 
 
-async def _lookup(address: str, cache: dict, key: str) -> GeocodeResult:
-    unavailable = False
-    for fetch in (_georef, _geoapify, _opencage, _nominatim):
-        try:
-            result = await fetch(address)
-        except ProviderUnavailable:
-            unavailable = True
-            continue
-        except Exception as exc:
-            # A malformed response from one provider must not prevent fallback.
-            logger.warning("Geocoding provider %s failed (%s)", getattr(fetch, "__name__", "unknown"), type(exc).__name__)
-            unavailable = True
-            continue
-        if result:
-            return _geocache_put(cache, key, result)
-    return _geocache_put(cache, key, GeocodeResult(temporary_error=unavailable))
+async def _lookup(address: str, country: str, province: str, cache: dict, key: str,
+                  context: Optional[GeocodingRunContext]) -> GeocodeResult:
+    token = _run_context.set(context)
+    try:
+        unavailable = False
+        for name, fetch in (("georef", _georef), ("geoapify", _geoapify),
+                            ("opencage", _opencage), ("nominatim", _nominatim)):
+            if context and name in context.unavailable:
+                unavailable = True
+                continue
+            try:
+                result = await fetch(address, country, province)
+            except ProviderUnavailable:
+                if context:
+                    context.unavailable.add(name)
+                unavailable = True
+                continue
+            except Exception as exc:
+                # A malformed response from one provider must not prevent fallback.
+                logger.warning("Geocoding provider %s failed (%s)", name, type(exc).__name__)
+                if context:
+                    context.unavailable.add(name)
+                unavailable = True
+                continue
+            if result and coordinate_status(result.lat, result.lng, country, province) == "verified":
+                return _geocache_put(cache, key, result)
+        return _geocache_put(cache, key, GeocodeResult(temporary_error=unavailable))
+    finally:
+        _run_context.reset(token)
 
 
-async def geocode(address: str, force: bool = False) -> GeocodeResult:
+async def geocode(address: str, country: str, province: str, force: bool = False,
+                  *, run_context: Optional[GeocodingRunContext] = None) -> GeocodeResult:
     global _geocache_dirty
     if not address or not _clean(address):
         return GeocodeResult()
+    scope = resolve_scope(country, province)
+    if scope is None:
+        return GeocodeResult(temporary_error=True)
+    country, province = scope
     cache = _geocache_load()
-    key = _geocache_key(address)
+    key = _geocache_key(address, country, province)
     cached = _cached_result(cache.get(key))
+    if cached is not _MISS and cached.lat is not None and coordinate_status(cached.lat, cached.lng, country, province) != "verified":
+        cached = _MISS
     # Explicit retries bypass only negative entries, never successful cache.
     if cached is not _MISS and (not force or cached.lat is not None):
         return cached
@@ -498,10 +534,11 @@ async def geocode(address: str, force: bool = False) -> GeocodeResult:
             if isinstance(entry, dict) and "failed_at" in entry:
                 cache.pop(key, None)
                 _geocache_dirty = True
-    inflight_key = key
+    # Sharing a lookup across runs would also share its provider failures.
+    inflight_key = (key, run_context)
     task = _inflight.get(inflight_key)
     if task is None:
-        task = asyncio.create_task(_lookup(address, cache, key))
+        task = asyncio.create_task(_lookup(address, country, province, cache, key, run_context))
         _inflight[inflight_key] = task
         task.add_done_callback(lambda finished: _inflight.pop(inflight_key, None))
     return await asyncio.shield(task)
